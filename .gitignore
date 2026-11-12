@@ -21,6 +21,9 @@ data/external/
 __pycache__/
 .ipynb_checkpoints/
 
+#Practice notebooks
+notebooks/practice.ipynb
+
 # OS
 Thumbs.db
 .DS_Store
