@@ -212,8 +212,124 @@ The Laramide age filter produced a *stronger* separator than any-age intrusions 
 
 >> 11 of 3,064 cells have <99% geology coverage, none of which are deposit cells. Zero-coverage cells sit at the state border where SGMC does not extend. Fractions remain unnormalized (they naturally sum to <1), preserving the information 'we have incomplete geological mapping here' rather than masking it.
 
+### 2.9 Spatial cross-validation
 
-[SEPARATION VALUES TO PASTE HERE AFTER SMOKE TEST]
+Random K-fold CV is invalid for this dataset because spatially adjacent
+cells share >90% of their feature values (Tobler's law). Random splits
+would place spatially-near cells in both train and test, inflating
+metrics by 20–40 F1 points on this class of problem.
+
+We use **leave-one-district-out CV with 30 km envelopes**:
+
+- Deposit cells were clustered into districts via DBSCAN (eps=40 km).
+  This produced 5 districts with ≥3 deposits (Miami-Globe-Superior,
+  Sierrita-Green Valley, Morenci, Bagdad, Oracle-San Manuel) plus
+  isolated deposits and one 2-deposit cluster.
+- The 5 large districts become individual CV folds. All remaining
+  isolated deposits (9 cells across Ajo, Bisbee, Kingman, Silver Bell,
+  and 5 others) were combined into a "scattered" fold.
+- For each fold, the held-out set is **all cells within 30 km of any
+  deposit in that fold** — deposits plus their background envelope.
+- Cells more than 30 km from every known deposit (2,461 cells, 80.3%
+  of grid) are always in the training set.
+
+The 30 km envelope size is chosen so that no porphyry's alteration halo
+(typically <15 km radius) is ever split between train and test.
+Consequently the model never sees any partial signature of a held-out
+district's deposits.
+
+| Fold | Cells | Deposits | Background |
+|---|---|---|---|
+| miami          | 123 | 12 | 111 |
+| sierrita       |  85 |  6 |  79 |
+| morenci        |  58 |  4 |  54 |
+| bagdad         |  59 |  3 |  56 |
+| oracle_sanman  |  54 |  3 |  51 |
+| scattered      | 224 |  9 | 215 |
+| (no fold)      | 2461 | 0 | 2461 |
+
+Each fold answers a distinct geological question: Can the model find
+the largest district (Miami) without training on any Miami deposits?
+Can it find the single largest AZ porphyry (Morenci)? Can it identify
+isolated porphyries (scattered) given training only on dense districts?
+
+**Reporting caveat:** fold sizes are imbalanced (3–12 deposits). Per-fold metrics are reported individually; aggregate metrics use deposit-weighted averaging so that miami's 12 positives count more than bagdad's 3. Fold metrics for bagdad and oracle_sanman carry wide confidence intervals
+due to small positive sample count and are reported as ranges where appropriate.
+
+
+### 2.91 Log transforms
+
+Features were log-transformed with log1p (natural log of x+1) if and
+only if |skewness| exceeded 1.0 AND the feature was strictly non-negative.
+Transformed features (suffix _log): Cu_mean, Cu_max, Pb_mean, Pb_max,
+dist_intrusion_laramide_m, dist_intrusion_any_m, dist_fault_any_m.
+Mag_max and mag_std were checked individually and transformed only if
+their skew exceeded the same threshold.
+
+**Not transformed, with explicit reasons:**
+
+- Cu_Pb_logratio — already on log scale by construction (§2.10)
+- Mo_frac_above, As_frac_above, *_frac_unknown — bounded [0,1],
+  log1p(0) undefined for the many true zeros
+- mag_mean, mag_min — signed (nT can be negative over magnetic lows);
+  log undefined. Physical units (nT) are already interpretable and
+  tree models are invariant to monotone transforms of scale.
+- frac_* — bounded [0,1], sum to ≤1, log1p distorts the interpretation
+
+Log1p was preferred over log because many features have structural
+zeros (cells with no intrusive rocks have frac = 0; cells whose
+centroid lies inside a Laramide intrusion have distance = 0),
+and log1p handles zeros gracefully.
+
+**Raw and logged versions were NOT both kept.** A monotone transform
+of a feature carries no independent information for a tree model, and
+keeping both would halve the interpretability of Phase 5 SHAP feature
+importance by splitting importance across two identical columns. Raw
+versions remain in `grid_features` (for Phase 3 EDA display and
+Phase 5 partial-dependence plots) but are excluded from FEATURE_COLS_FINAL.
+
+### 2.92 Feature scaling
+
+No global feature scaling was applied. Tree-based models (Random
+Forest, XGBoost, LightGBM) are scale-invariant. A logistic regression
+baseline (Phase 4) uses StandardScaler within a per-fold
+sklearn Pipeline so that scaling statistics are fitted on training
+data only, avoiding test-set leakage into feature preprocessing.
+
+### 2.923 Geochemistry — continuous
+
+Cu_mean_log and Cu_max_log both show the deposit class shifted one full peak-width to the right of the non-deposit class, matching the Cohen's d values of +0.98 and +0.65 from the Phase 2.6 smoke test. The geological reading is direct: porphyry Cu systems are surrounded by kilometer-scale Cu enrichment halos formed by hydrothermal fluid flow, and cells inside those halos should show elevated stream-sediment Cu. The feature is capturing that halo.
+
+The distributions overlap between log1p ≈ 4.0 and 5.9 (Cu ≈ 55–365 ppm). That overlap has at least four interpretations, and I cannot distinguish them from the histogram alone: (i) unmapped porphyries mislabeled as background (the presence-only problem from methodology §3), (ii) contaminated stream sediments near historical mining, (iii) non-porphyry Cu-bearing geology (skarns, supergene zones), or (iv) cells with one or two samples where the mean is unreliable. Distinguishing these is a Phase 5 error-analysis task, not a Phase 3.1 task.
+
+Note also that a small number of deposit cells sit below log1p ≈ 4.5 (Cu < 90 ppm). These are likely deposits buried under post-mineral cover or located up-drainage from their stream-sediment sample site. This is the presence-only problem in reverse and will constrain how well Cu_mean_log can predict on its own.
+
+Pb_mean_log and Pb_max_log do not show this pattern — the median lines for deposits and non-deposits are nearly coincident and the distributions overlap almost completely, consistent with d = +0.05 and +0.00. This is expected: Pb is a skarn/epithermal pathfinder, not a porphyry pathfinder. Non-deposit cells with extreme Pb (up to 24,000 ppm) are likely galena veins or old smelter contamination.
+
+Cu_Pb_logratio shows moderate separation (d = +0.51) — its red median sits visibly to the right of the blue median, matching the porphyry-vs-skarn discrimination it was designed for. It is retained as a feature.
+
+Action: all five features retained. The overlap is not a defect to fix; it's the reason the problem is non-trivial and why the model needs the Laramide-intrusion distance feature (d = −1.31) to disambiguate the middle cases.
+
+### 2.293 — Correlations and redundancy
+
+Spearman correlations across all 24 features reveal four redundancy clusters
+for Phase 4 ablation to test: (i) Cu_mean_log and Cu_max_log at r=0.9;
+(ii) Pb_mean_log and Pb_max_log at r=0.9; (iii) mag_mean and mag_max at r=1.0
+(effectively identical); (iv) dist_intrusion_laramide_m and dist_intrusion_any_m
+at r=0.8. These are expected — they represent the same underlying
+measurement (Cu, Pb, magnetic field, intrusion proximity) at different
+quantiles. Redundancy was NOT resolved by correlation-based feature
+selection (that would leak test-fold information); it is scheduled for
+CV-fold ablation in Phase 4.
+
+One unexpected correlation is `dist_intrusion_any_m × dist_fault_any_m_log = −0.6`,
+reflecting the extensional Basin-and-Range fault systems of western Arizona
+where intrusions are sparse. Flagged for Phase 5 investigation.
+
+Rock-type fraction correlations in the naive Spearman view are heavily
+contaminated by the compositional closure constraint. CLR-corrected
+correlations replace the naive ones for any geological interpretation
+(see `reports/figures/corr_fractions_clr.html`).
 ---
 
 ## 3. Known limitations
